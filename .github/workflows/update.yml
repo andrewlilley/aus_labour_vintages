@@ -1,0 +1,108 @@
+name: Update ABS vintages
+
+on:
+  schedule:
+    # Check once a day at 11:45am Sydney time, 15th to 25th of the month (ABS publishes at 11:30am).
+    # Cron is UTC only, so both offsets are scheduled and the gate job keeps the one that is 11:45 in Sydney:
+    - cron: "45 0 15-25 * *"  # 11:45 AEDT (daylight saving, UTC+11)
+    - cron: "45 1 15-25 * *"  # 11:45 AEST (standard time, UTC+10)
+  workflow_dispatch:
+    inputs:
+      force_release:
+        description: "Rebuild and publish the release even if no new ABS file was found"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-vintages
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          offset=$(TZ=Australia/Sydney date +%z)
+          if [ "$EVENT" != "schedule" ] \
+             || { [ "$offset" = "+1100" ] && [ "$SCHEDULE" = "45 0 15-25 * *" ]; } \
+             || { [ "$offset" = "+1000" ] && [ "$SCHEDULE" = "45 1 15-25 * *" ]; }; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Not 11:45 in Sydney for this schedule (Sydney offset $offset); skipping."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  update:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          use-public-rspm: true
+
+      - uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          packages: |
+            any::httr2
+            any::rvest
+            any::xml2
+            any::dplyr
+            any::purrr
+            any::stringr
+            any::lubridate
+            any::tibble
+            any::readabs
+            any::arrow
+
+      - name: Download new ABS releases
+        run: Rscript downloader.R
+
+      - name: Commit new files
+        id: commit
+        run: |
+          git add data/abs_6202001
+          if git diff --cached --quiet; then
+            echo "No new ABS files."
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            files=$(git diff --cached --name-only | xargs -n1 basename | tr '\n' ' ')
+            git config user.name "github-actions[bot]"
+            git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+            git commit -m "Add ABS release: $files"
+            git push
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Parquet and CSV
+        id: build
+        if: steps.commit.outputs.new == 'true' || inputs.force_release
+        run: Rscript build_flat_file.R
+
+      - name: Publish release
+        if: steps.commit.outputs.new == 'true' || inputs.force_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VINTAGE: ${{ steps.build.outputs.vintage }}
+          VINTAGE_LABEL: ${{ steps.build.outputs.vintage_label }}
+        run: |
+          tag="vintage-${VINTAGE}"
+          files="data/abs_6202001_vintages.parquet data/abs_6202001_vintages.csv.gz"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release upload "$tag" $files --clobber
+          else
+            gh release create "$tag" $files --latest \
+              --title "Labour Force vintages to ${VINTAGE_LABEL}" \
+              --notes "All vintages of ABS 6202.0 Table 1, up to and including the ${VINTAGE_LABEL} release."
+          fi

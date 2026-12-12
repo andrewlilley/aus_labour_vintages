@@ -1,0 +1,10 @@
+.DS_Store
+.Rhistory
+.RData
+.Rproj.user/
+# built outputs are published as GitHub Release assets, not committed
+data/flat_file.csv
+data/abs_6202001_vintages.*
+# local analysis, not part of the shared dataset
+analysis.R
+loader.R
